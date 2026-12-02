@@ -45,6 +45,21 @@ python3 -m marketdesk serve
 
 居民替换一项材料后，只终止该项旧版本的待用权限。其他类别已有结论保持有效。形成签章后需先开始一轮补正，之前签过的凭据保留原内容并显示历史状态。协调员不能读取摘要，审计可以按本机构参与过的事实查看事件或核对签章片段。
 
+## 已认领咨询的权属异议
+
+纸卡编号只用于当次匿名认领，窗口陈述也只是文字线索：二者都不能改变归属。归属只能由异议流程的共同决定改变。
+
+1. 异议居民以本人已核验身份（关键写入需最近四分钟重新核验口令）调用 `file-dispute`，针对一条已认领咨询提出异议，选择该咨询所属摊位的一名在岗 `stall` 作为选定受理人员，并提交 1 至 4 项本机算出的材料摘要线索与陈述。原认领人不能对自己名下的咨询提异议；同一咨询同时只允许一件待处理异议。
+2. `list-intake-staff` 返回本摊位接访人员名册。只有被选定的受理员能通过 `view-dispute` 看到双方需要比对的材料线索明文摘要与逐类比对结果；同摊位其他接访员、其他机构均查不到该异议。受理员用 `record-dispute-comparison` 记录比对结论，服务器同时保存重算的逐类一致标记。
+3. 申请人与原认领人分别调用 `confirm-dispute-facts` 确认自己提供的核对事实；原认领人确认时冻结在案材料版本与摘要快照。异议人在自己的页面、时间线、结论、授权和回执列表中都看不到原认领者的材料摘要、核验员或其旧回执；系统本就不保存联系方式。
+4. 原摊位协调员（`coordinator` 且机构等于案件归属摊位）与同服务片区、另一独立机构的审计员（`auditor`，同 `area` 且机构不同）分别调用 `cast-dispute-vote` 投出 `uphold`（维持原归属）或 `transfer`（改由异议人办理）。两票一致时同一事务内作出共同决定；两票分歧时异议保持待处理，同一席位可凭新请求改判收敛，每次投票都写入审计链。
+5. 异议待处理期间，原申请的材料保管关系、授权、结论与签章全部保留，但 `open-review`（新增披露）与 `issue-certificate`（出具新凭据）返回 `dispute_in_progress`；协调清单、核验到期清单和授权页面对既有等待核验标注 `dispute_suspended` 与案件级 `dispute_hold`。时间照常流逝，期间过期的授权在裁定后仍按原期限规则不可重新开通。
+6. 裁定 `uphold` 后持有解除，原认领人可继续办理；裁定 `transfer` 时建立新的归属边界（`ownership_boundaries` 与材料、授权、结论、凭据上的 `boundary`）：案件 `owner` 改为异议人，清单、轮次从边界 2 重新开始且全部为空。原边界的任何摘要、核验、授权或回执都不进入新人的页面；原认领人仍可在自己的旧边界页面查看并核对自己的旧回执。
+7. 旧签章用原密钥仍可验签且 `valid=true`，状态新增 `ownership_transferred`，表示它仍证明签发当时的事实，但此后不再证明当前归属；维持原归属时状态仍为 `current`/`historical` 等原语义。
+8. 异议受理与签章相遇时，两类写入都经 `BEGIN IMMEDIATE` 事务串行化；审计链序号与时间戳给出各动作合法发生的先后（先提交的签章合法有效，后受理的异议可继续；先受理则签章被持有规则拒绝）。`file-dispute`、`confirm-dispute-facts`、`record-dispute-comparison`、`cast-dispute-vote` 均支持同一请求编号与原内容重放；决定生效后重复投票返回 `dispute_decided`，重复提交同一决定不会二次建立归属边界或续办。
+
+`python3 -m unittest discover -s tests -p test_disputes.py -v` 覆盖维持/转移两种裁定、已签与未签申请、受理前后流程、双方页面/会话/独占回执文件隔离、席位与片区越权、分歧收敛、幂等与并发顺序；`python3 -m marketdesk demo` 末尾的异议章节用合成人员在真实回环接口上走完转移流程。
+
 ## 接口约定
 
 本机回环 API 接收 UTF-8 JSON。POST `/v1/session` 提交 `code` 和 `password`，后续在 Bearer 请求头中带会话凭据。POST `/v1/recheck` 接收 `password`，POST `/v1/change-password` 接收 `previous` 和 `new`。所有日常办理统一 POST `/v1/call`，顶层含 `action`、`request` 和 `body`。成功在 `data` 中返回，失败在 `error` 中返回稳定代码和值。已生效的写入可由同一身份使用原请求编号及原内容取得原结果。授权打开等敏感读取会重新验证当前权限，历史成功结果不重新授予敏感读取权。所有时间为 UTC Unix 秒，期限采用左闭右开区间。
@@ -56,6 +71,13 @@ python3 -m marketdesk serve
 | `view-consultation`、`discard-consultation` | `consultation` |
 | `list-consultations` | 可选 `state`、`after`、`limit` |
 | `claim-consultation` | `consultation`、`claim_card` |
+| `list-intake-staff` | `consultation`，返回该咨询所属摊位的在岗接访人员 |
+| `file-dispute` | `dispute`、`consultation`、`handler`、`statement`、`clues`（`category`+`digest` 列表，1 至 4 项） |
+| `confirm-dispute-facts` | `dispute`，可选 `note`；申请人与原认领人各自确认 |
+| `record-dispute-comparison` | `dispute`、`conclusion`（`clues_consistent`/`clues_inconsistent`/`clues_partial`），可选 `note`；仅选定受理员 |
+| `cast-dispute-vote` | `dispute`、`verdict`（`uphold`/`transfer`）、`reason`，可选 `note`；协调员与同片区独立审计员各投一席 |
+| `view-dispute` | `dispute`；按当事人、选定受理员、两类裁定岗位分别投影 |
+| `list-disputes` | 可选 `state`、`after`、`limit`；按居民当事、受理员经办、摊位协调、同片区审计四个范围 |
 | `attach-material` | `case`、`version`、`category`、`digest` |
 | `grant-review` | `case`、`version`、`category`、`reviewer`、`permission`、`expires` |
 | `revoke-review`、`open-review` | `permission` |

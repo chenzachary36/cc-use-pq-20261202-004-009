@@ -11,6 +11,25 @@ def case(db, cid):
     return row
 
 
+def boundary_segment(db, cid, owner):
+    return db.execute(
+        "SELECT * FROM ownership_boundaries WHERE case_id=? AND owner=? ORDER BY boundary DESC LIMIT 1",
+        (cid, owner),
+    ).fetchone()
+
+
+def viewer_boundary(db, who, row):
+    """居民按自己拥有过的归属边界投影；工作人员看当前边界。返回 (boundary, scope)。"""
+    if who.role == "resident":
+        if who.code == row["owner"]:
+            return row["boundary"], "current"
+        segment = boundary_segment(db, row["code"], who.code)
+        if segment is not None:
+            return segment["boundary"], "former"
+        return None, "none"
+    return row["boundary"], "staff"
+
+
 def owner(who, row):
     if who.role != "resident" or who.code != row["owner"]:
         forbidden()
@@ -26,18 +45,21 @@ def accepting(row):
         stale("case_locked", "申请当前不接收此操作")
 
 
-def current(db, cid, kind):
+def current(db, cid, kind, boundary=None):
+    if boundary is None:
+        parent = case(db, cid)
+        boundary = parent["boundary"]
     return db.execute(
-        """SELECT * FROM material WHERE case_id=? AND category=? AND retired IS NULL""",
-        (cid, kind),
+        """SELECT * FROM material WHERE case_id=? AND category=? AND boundary=? AND retired IS NULL""",
+        (cid, kind, boundary),
     ).fetchone()
 
 
-def latest_finding(db, cid, kind, version):
+def latest_finding(db, cid, kind, version, boundary):
     return db.execute(
         """SELECT * FROM findings WHERE case_id=? AND category=? AND material_revision=?
-           ORDER BY seq DESC LIMIT 1""",
-        (cid, kind, version),
+           AND boundary=? ORDER BY seq DESC LIMIT 1""",
+        (cid, kind, version, boundary),
     ).fetchone()
 
 
@@ -77,24 +99,29 @@ def attach(db, who, now, data):
     hashed = digest(data["digest"])
     if kind not in CHECKLISTS[row["topic"]]:
         stale("category_not_requested", "当前业务清单不要求这类材料")
-    prior = current(db, row["code"], kind)
+    boundary = row["boundary"]
+    prior = current(db, row["code"], kind, boundary)
     if prior is not None and prior["digest"] == hashed:
         return {"case": row["code"], "version": row["version"], "category": kind,
-                "material_revision": prior["revision"], "unchanged": True}
+                "boundary": boundary, "material_revision": prior["revision"], "unchanged": True}
     next_revision = prior["revision"] + 1 if prior else 1
     if prior:
-        db.execute("UPDATE material SET retired=? WHERE case_id=? AND category=? AND revision=?",
-                   (now, row["code"], kind, prior["revision"]))
-    revoked = withdraw_matching(db, now, "case_id=? AND category=?", (row["code"], kind), "material_replaced")
+        db.execute(
+            "UPDATE material SET retired=? WHERE case_id=? AND category=? AND boundary=? AND revision=?",
+            (now, row["code"], kind, boundary, prior["revision"]),
+        )
+    revoked = withdraw_matching(db, now, "case_id=? AND category=? AND boundary=?",
+                                (row["code"], kind, boundary), "material_replaced")
     db.execute(
-        "INSERT INTO material(case_id,category,revision,digest,deposited) VALUES(?,?,?,?,?)",
-        (row["code"], kind, next_revision, hashed, now),
+        "INSERT INTO material(case_id,category,boundary,revision,digest,deposited) VALUES(?,?,?,?,?,?)",
+        (row["code"], kind, boundary, next_revision, hashed, now),
     )
     changed = next_version(db, now, row["code"])
     audit.log(db, now, who.code, "material_attached", kind, cid=row["code"], offices=(row["office"],),
-              detail={"category": kind, "revision": next_revision})
+              detail={"category": kind, "revision": next_revision, "boundary": boundary})
     return {"case": row["code"], "version": changed["version"], "category": kind,
-            "material_revision": next_revision, "invalidated_permissions": revoked}
+            "boundary": boundary, "material_revision": next_revision,
+            "invalidated_permissions": revoked}
 
 
 def dispose(db, who, now, data):
@@ -130,15 +157,17 @@ def reopen(db, who, now, data):
     return {"case": row["code"], "version": row["version"] + 1, "cycle": row["cycle"] + 1, "state": "collecting"}
 
 
-def progress(db, row, include_material=False):
+def progress(db, row, include_material=False, boundary=None):
+    boundary = row["boundary"] if boundary is None else boundary
     result = []
     for kind in expected_categories(row):
-        item = current(db, row["code"], kind)
+        item = current(db, row["code"], kind, boundary)
         if item is None:
-            result.append({"category": kind, "status": "missing"})
+            result.append({"category": kind, "boundary": boundary, "status": "missing"})
             continue
-        finding = latest_finding(db, row["code"], kind, item["revision"])
-        entry = {"category": kind, "revision": item["revision"], "deposited": item["deposited"],
+        finding = latest_finding(db, row["code"], kind, item["revision"], boundary)
+        entry = {"category": kind, "boundary": boundary, "revision": item["revision"],
+                 "deposited": item["deposited"],
                  "status": finding["result"] if finding else "pending"}
         if include_material:
             entry["digest"] = item["digest"]

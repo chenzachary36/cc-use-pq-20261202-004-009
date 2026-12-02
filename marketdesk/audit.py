@@ -12,16 +12,19 @@ def event(seq, now, actor, action, subject, cid, detail, offices):
             "case_id": cid, "details": detail, "offices": sorted(set(offices))}
 
 
-def log(db, now, actor, action, subject, *, cid=None, detail=None, offices=()):
+def log(db, now, actor, action, subject, *, cid=None, detail=None, offices=(), boundary=None):
     tail = db.execute("SELECT seq,fingerprint FROM audit ORDER BY seq DESC LIMIT 1").fetchone()
     seq = tail["seq"] + 1 if tail else 1
     older = tail["fingerprint"] if tail else GENESIS
     value = event(seq, now, actor, action, subject, cid, detail or {}, offices)
     current = fingerprint([older, value])
+    if boundary is None and cid is not None:
+        parent = db.execute("SELECT boundary FROM cases WHERE code=?", (cid,)).fetchone()
+        boundary = parent["boundary"] if parent is not None else None
     db.execute(
-        "INSERT INTO audit VALUES(?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO audit VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (seq, now, action, actor, subject, cid, canonical(value["details"]),
-         canonical(value["offices"]), older, current),
+         canonical(value["offices"]), older, current, boundary),
     )
     db.executemany("INSERT INTO audience(office,seq) VALUES(?,?)", ((org, seq) for org in value["offices"]))
 

@@ -4,17 +4,22 @@ import json
 
 from . import materials
 from .contracts import ROLE_CATEGORY, category, choose, fields, forbidden, integer, missing
-from .views import case_access
+from .views import access_for
 
 MATERIAL_EVENTS = {
     "material_attached", "permission_granted", "permission_ended",
     "material_disclosed", "finding_entered", "review_returned",
 }
-EVENTS = MATERIAL_EVENTS | {"consultation_claimed", "case_closed", "case_reopened", "certificate_issued"}
+DISPUTE_EVENTS = {
+    "dispute_filed", "dispute_facts_confirmed", "dispute_comparison_recorded",
+    "dispute_vote_cast", "dispute_decision",
+}
+EVENTS = MATERIAL_EVENTS | {"consultation_claimed", "case_closed", "case_reopened",
+                            "certificate_issued"} | DISPUTE_EVENTS
 
 
 def query_policy(db, who, row):
-    if case_access(who, row):
+    if access_for(db, who, row):
         return "", ()
     if who.role in ROLE_CATEGORY:
         matched = db.execute(
@@ -31,7 +36,8 @@ def query_policy(db, who, row):
 def visible_details(who, details):
     if who.role == "coordinator":
         return {field: details[field] for field in
-                ("category", "revision", "cycle", "previous_cycle", "covered", "result", "expires")
+                ("category", "revision", "cycle", "previous_cycle", "covered", "result", "expires",
+                 "outcome", "seat", "verdict")
                 if field in details}
     return details
 
@@ -44,6 +50,10 @@ def list_events(db, who, now, data):
     limit = integer(data.get("limit", 40), "页长", low=1, high=100)
     where = ["a.case_id=?", "a.seq>?"]
     args = [row["code"], after]
+    if who.role == "resident":
+        boundary, _scope = materials.viewer_boundary(db, who, row)
+        where.append("a.boundary=?")
+        args.append(boundary)
     if "kind" in data:
         kind = choose(data["kind"], EVENTS, "事件类型")
         where.append("a.action=?")
@@ -67,13 +77,14 @@ def list_events(db, who, now, data):
 def cycle_comparison(db, who, now, data):
     fields(data, ("case", "from_cycle", "to_cycle"))
     row = materials.case(db, data["case"])
-    if not case_access(who, row):
+    if not access_for(db, who, row):
         missing()
+    boundary, _scope = materials.viewer_boundary(db, who, row)
     first = integer(data["from_cycle"], "原入证轮次", low=1)
     second = integer(data["to_cycle"], "目标入证轮次", low=first + 1)
     docs = db.execute(
-        "SELECT cycle,payload FROM certificates WHERE case_id=? AND cycle IN (?,?) ORDER BY cycle",
-        (row["code"], first, second),
+        "SELECT cycle,payload FROM certificates WHERE case_id=? AND boundary=? AND cycle IN (?,?) ORDER BY cycle",
+        (row["code"], boundary, first, second),
     ).fetchall()
     if len(docs) != 2:
         missing()
@@ -90,4 +101,5 @@ def cycle_comparison(db, who, now, data):
             "current_revision": right[0] if right else None,
             "same_finding": left == right,
         })
-    return {"case": row["code"], "from_cycle": first, "to_cycle": second, "changes": changes}
+    return {"case": row["code"], "boundary": boundary, "from_cycle": first, "to_cycle": second,
+            "changes": changes}

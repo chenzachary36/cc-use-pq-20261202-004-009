@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import json
 import time
 
-from . import audit, certificates, consultations, export, identity, integrity, materials, registry_report, review, timeline, views, workload
+from . import audit, certificates, consultations, disputes, export, identity, integrity, materials, registry_report, review, timeline, views, workload
 from .contracts import canonical, fields, fingerprint, identifier, integer, refuse, stale, unauthenticated
 
 
@@ -23,6 +23,13 @@ ACTIONS = {
     "retire-session": Action(identity.retire_session, True),
     "signout": Action(identity.signout, True),
     "staff-list": Action(identity.list_staff, False),
+    "list-intake-staff": Action(disputes.intake_staff, False),
+    "file-dispute": Action(disputes.file, True, True),
+    "confirm-dispute-facts": Action(disputes.confirm_facts, True, True),
+    "record-dispute-comparison": Action(disputes.record_comparison, True, True),
+    "cast-dispute-vote": Action(disputes.cast_vote, True, True),
+    "view-dispute": Action(disputes.detail, False),
+    "list-disputes": Action(disputes.queue, False),
     "record-consultation": Action(consultations.record, True, key=True),
     "revise-consultation": Action(consultations.revise, True, key=True, request_parameter=True),
     "discard-consultation": Action(consultations.discard, True, True),

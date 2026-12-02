@@ -1,25 +1,41 @@
 """用身份限定居民办件、经办工作清单与隐私投影。"""
 
-from . import materials, review
+from . import disputes, materials, review
 from .contracts import choose, fields, forbidden, identifier, integer, missing
 
 
-def case_access(who, row):
-    return who.code == row["owner"] or who.role in {"coordinator", "auditor"} and who.office == row["office"]
+def access_for(db, who, row):
+    if who.role == "resident":
+        if who.code == row["owner"]:
+            return True
+        return materials.boundary_segment(db, row["code"], who.code) is not None
+    return who.role in {"coordinator", "auditor"} and who.office == row["office"]
 
 
 def overview(db, who, row):
-    return {
+    boundary, scope = materials.viewer_boundary(db, who, row)
+    hold = disputes.active_for_case(db, row["code"]) if scope == "current" else None
+    result = {
         "case": row["code"], "topic": row["topic"], "state": row["state"], "version": row["version"],
-        "cycle": row["cycle"], "office": row["office"], "created": row["created"], "changed": row["changed"],
-        "items": materials.progress(db, row, include_material=who.code == row["owner"]),
+        "cycle": row["cycle"], "boundary": boundary, "boundary_scope": scope,
+        "office": row["office"], "created": row["created"], "changed": row["changed"],
+        "items": materials.progress(
+            db, row, include_material=who.role == "resident" and scope in {"current", "former"},
+            boundary=boundary),
     }
+    if who.role == "resident" and scope == "former":
+        result["ownership"] = {"current_owner": row["owner"], "my_boundary": boundary,
+                               "status": "transferred_out"}
+    if hold is not None:
+        result["dispute_hold"] = {"dispute": hold["code"], "state": hold["state"],
+                                  "outcome": hold["outcome"]}
+    return result
 
 
 def one(db, who, now, data):
     fields(data, ("case",))
     row = materials.case(db, data["case"])
-    if not case_access(who, row):
+    if not access_for(db, who, row):
         missing()
     return overview(db, who, row)
 
@@ -28,21 +44,26 @@ def case_list(db, who, now, data):
     fields(data, optional=("after", "limit", "state"))
     marker = identifier(data["after"], "游标") if "after" in data else ""
     limit = integer(data.get("limit", 30), "页长", low=1, high=100)
+    state = choose(data["state"], {"collecting", "certified", "closed"}, "申请状态") if "state" in data else None
     if who.role == "resident":
-        column, key = "owner", who.code
+        state_clause = "AND c.state=?" if state else ""
+    else:
+        state_clause = "AND state=?" if state else ""
+    state_args = (state,) if state else ()
+    if who.role == "resident":
+        rows = db.execute(
+            f"""SELECT DISTINCT c.* FROM cases c
+               JOIN ownership_boundaries b ON b.case_id=c.code AND b.owner=?
+               WHERE c.code>? {state_clause} ORDER BY c.code LIMIT ?""",
+            (who.code, marker, *state_args, limit + 1),
+        ).fetchall()
     elif who.role in {"coordinator", "auditor"}:
-        column, key = "office", who.office
+        rows = db.execute(
+            f"SELECT * FROM cases WHERE office=? AND code>? {state_clause} ORDER BY code LIMIT ?",
+            (who.office, marker, *state_args, limit + 1),
+        ).fetchall()
     else:
         forbidden()
-    arguments = [key, marker]
-    query = ""
-    if "state" in data:
-        query = "AND state=?"
-        arguments.append(choose(data["state"], {"collecting", "certified", "closed"}, "申请状态"))
-    rows = db.execute(
-        f"SELECT * FROM cases WHERE {column}=? AND code>? {query} ORDER BY code LIMIT ?",
-        (*arguments, limit + 1),
-    ).fetchall()
     entries = [overview(db, who, row) for row in rows[:limit]]
     return {"items": entries, "next_after": entries[-1]["case"] if len(rows) > limit else None}
 
@@ -62,7 +83,9 @@ def permission_index(db, who, now, data):
             ORDER BY code LIMIT ?""",
         (*args, limit + 1),
     ).fetchall()
-    entries = [review.permission_view(row, now) for row in rows[:limit]]
+    held = {row["case_id"] for row in db.execute(
+        "SELECT case_id FROM dispute_cases WHERE state='open'").fetchall()}
+    entries = [review.permission_view(row, now, suspended=row["case_id"] in held) for row in rows[:limit]]
     return {"items": entries, "next_after": entries[-1]["permission"] if len(rows) > limit else None}
 
 
@@ -71,17 +94,22 @@ def findings(db, who, now, data):
     row = materials.case(db, data["case"])
     after = integer(data.get("after", 0), "游标", high=2**63 - 1)
     limit = integer(data.get("limit", 30), "页长", low=1, high=100)
-    own = who.role == "resident" and who.code == row["owner"]
-    if case_access(who, row):
+    resident_scope = None
+    boundary, scope = materials.viewer_boundary(db, who, row)
+    own = who.role == "resident" and scope in {"current", "former"}
+    if access_for(db, who, row):
         criterion, params = "", ()
+        if who.role == "resident":
+            resident_scope = boundary
+            criterion, params = "AND boundary=?", (boundary,)
     else:
         criterion, params = "AND reviewer=?", (who.code,)
     result = db.execute(
-        f"""SELECT seq,category,material_revision,reviewer,permission,result,reason,decided
+        f"""SELECT seq,category,boundary,material_revision,reviewer,permission,result,reason,decided
             FROM findings WHERE case_id=? AND seq>? {criterion} ORDER BY seq LIMIT ?""",
         (row["code"], after, *params, limit + 1),
     ).fetchall()
-    if not result and not case_access(who, row):
+    if not result and not access_for(db, who, row):
         if not db.execute("SELECT 1 FROM findings WHERE case_id=? AND reviewer=?", (row["code"], who.code)).fetchone():
             missing()
     entries = []
@@ -89,7 +117,7 @@ def findings(db, who, now, data):
         entry = dict(item)
         if not own and who.code != item["reviewer"]:
             del entry["reason"]
-        current = materials.current(db, row["code"], item["category"])
+        current = materials.current(db, row["code"], item["category"], item["boundary"])
         entry["current_material"] = current is not None and item["material_revision"] == current["revision"]
         entries.append(entry)
     return {"items": entries, "next_after": entries[-1]["seq"] if len(result) > limit else None}

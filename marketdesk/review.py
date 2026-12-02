@@ -1,6 +1,6 @@
 """按人、用途、材料版本和时限核对授权，记录不可改写的结论。"""
 
-from . import audit, identity, materials
+from . import audit, disputes, identity, materials
 from .contracts import ROLE_CATEGORY, category, choose, digest, fields, forbidden, identifier, integer, missing, stale
 
 MAX_HOURS = 48
@@ -35,16 +35,18 @@ def grant(db, who, now, data):
     materials.check_version(row, data["version"])
     kind = category(data["category"])
     reviewer = reviewer_role(db, row, identifier(data["reviewer"], "核验人"), now, kind)
-    item = materials.current(db, row["code"], kind)
+    boundary = row["boundary"]
+    item = materials.current(db, row["code"], kind, boundary)
     if item is None:
         stale("missing_material", "请先提交对应材料摘要")
-    if materials.latest_finding(db, row["code"], kind, item["revision"]):
+    if materials.latest_finding(db, row["code"], kind, item["revision"], boundary):
         stale("material_already_checked", "该版材料已有结论，补正需先提交新版")
     code = identifier(data["permission"], "授权编号")
     end = integer(data["expires"], "授权截止", low=now + 1, high=now + MAX_HOURS * 3600)
     active = db.execute(
-        """SELECT * FROM permissions WHERE case_id=? AND category=? AND state IN ('issued','viewed')""",
-        (row["code"], kind),
+        """SELECT * FROM permissions WHERE case_id=? AND category=? AND boundary=?
+           AND state IN ('issued','viewed')""",
+        (row["code"], kind, boundary),
     ).fetchone()
     if active:
         if active["expires"] > now:
@@ -53,25 +55,28 @@ def grant(db, who, now, data):
     if db.execute("SELECT 1 FROM permissions WHERE code=?", (code,)).fetchone():
         stale("permission_exists", "授权编号已使用")
     db.execute(
-        """INSERT INTO permissions(code,case_id,owner,reviewer,office,category,material_revision,
+        """INSERT INTO permissions(code,case_id,boundary,owner,reviewer,office,category,material_revision,
                                    material_digest,issued,expires,state)
-           VALUES(?,?,?,?,?,?,?,?,?,?,'issued')""",
-        (code, row["code"], who.code, reviewer["code"], reviewer["office"], kind,
+           VALUES(?,?,?,?,?,?,?,?,?,?,?,'issued')""",
+        (code, row["code"], boundary, who.code, reviewer["code"], reviewer["office"], kind,
          item["revision"], item["digest"], now, end),
     )
     audit.log(db, now, who.code, "permission_granted", code, cid=row["code"],
-              offices=(row["office"], reviewer["office"]), detail={"category": kind, "expires": end})
+              offices=(row["office"], reviewer["office"]),
+              detail={"category": kind, "expires": end, "boundary": boundary})
     return permission_view(read_permission(db, code), now)
 
 
-def permission_view(row, now):
+def permission_view(row, now, *, suspended=False):
     state = row["state"]
     if state in {"issued", "viewed"} and now >= row["expires"]:
         state = "expired"
     return {
-        "permission": row["code"], "case": row["case_id"], "reviewer": row["reviewer"],
+        "permission": row["code"], "case": row["case_id"], "boundary": row["boundary"],
+        "reviewer": row["reviewer"],
         "office": row["office"], "category": row["category"], "material_revision": row["material_revision"],
         "expires": row["expires"], "state": state, "reason": row["close_reason"],
+        "dispute_suspended": bool(suspended and state in {"issued", "viewed"}),
     }
 
 
@@ -100,7 +105,7 @@ def live(db, who, now, grant_row):
     identity.office(db, row["office"])
     if not identity.available(identity.lookup(db, row["owner"])):
         stale("resident_unavailable", "该居民账号当前无法授权")
-    current = materials.current(db, row["code"], grant_row["category"])
+    current = materials.current(db, row["code"], grant_row["category"], grant_row["boundary"])
     if (current is None or current["revision"] != grant_row["material_revision"]
             or current["digest"] != grant_row["material_digest"]):
         stale("stale_material", "授权材料与当前版本不符")
@@ -112,10 +117,12 @@ def open_grant(db, who, now, data):
     item = read_permission(db, data["permission"])
     row = live(db, who, now, item)
     identity.require_fresh(db, who, now)
+    disputes.assert_hold(db, row["code"])
     if item["state"] == "issued":
         db.execute("UPDATE permissions SET state='viewed',opened=? WHERE code=?", (now, item["code"]))
         audit.log(db, now, who.code, "material_disclosed", item["code"], cid=row["code"],
-                  offices=(row["office"], who.office), detail={"category": item["category"]})
+                  offices=(row["office"], who.office), detail={"category": item["category"],
+                                                              "boundary": item["boundary"]})
     return permission_view(read_permission(db, item["code"]), now) | {"digest": item["material_digest"]}
 
 
@@ -131,17 +138,21 @@ def decide(db, who, now, data):
     result = choose(data["result"], REASONS, "结论")
     reason = choose(data["reason"], REASONS[result], "说明代码")
     seq = db.execute(
-        """INSERT INTO findings(permission,case_id,category,material_revision,digest,reviewer,office,result,reason,decided)
-           VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING seq""",
-        (item["code"], row["code"], item["category"], item["material_revision"], item["material_digest"],
-         who.code, who.office, result, reason, now),
+        """INSERT INTO findings(permission,case_id,boundary,category,material_revision,digest,reviewer,
+                                office,result,reason,decided)
+           VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING seq""",
+        (item["code"], row["code"], item["boundary"], item["category"], item["material_revision"],
+         item["material_digest"], who.code, who.office, result, reason, now),
     ).fetchone()[0]
     db.execute("UPDATE permissions SET state='used',ended=? WHERE code=?", (now, item["code"]))
     changed = materials.next_version(db, now, row["code"])
     audit.log(db, now, who.code, "finding_entered", item["code"], cid=row["code"],
-              offices=(who.office, row["office"]), detail={"seq": seq, "result": result, "category": item["category"]})
+              offices=(who.office, row["office"]),
+              detail={"seq": seq, "result": result, "category": item["category"],
+                      "boundary": item["boundary"]})
     return {"finding": seq, "case": row["code"], "version": changed["version"],
-            "category": item["category"], "material_revision": item["material_revision"], "result": result}
+            "boundary": item["boundary"], "category": item["category"],
+            "material_revision": item["material_revision"], "result": result}
 
 
 def return_grant(db, who, now, data):

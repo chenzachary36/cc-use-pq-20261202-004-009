@@ -11,10 +11,12 @@ def scan_permits(db):
         active = grant["state"] in {"viewed", "issued"}
         row = materials.case(db, grant["case_id"])
         found = db.execute("SELECT * FROM findings WHERE permission=?", (grant["code"],)).fetchone()
-        if grant["owner"] != row["owner"]:
+        if grant["owner"] != row["owner"] and not db.execute(
+                "SELECT 1 FROM ownership_boundaries WHERE case_id=? AND boundary=? AND owner=?",
+                (grant["case_id"], grant["boundary"], grant["owner"])).fetchone():
             yield "permission_subject", grant["code"]
         if active:
-            latest = materials.current(db, row["code"], grant["category"])
+            latest = materials.current(db, row["code"], grant["category"], grant["boundary"])
             if latest is None or latest["revision"] != grant["material_revision"] or row["state"] != "collecting":
                 yield "permission_current_material", grant["code"]
         if (grant["state"] == "used") != bool(found):
@@ -24,6 +26,8 @@ def scan_permits(db):
             actual = (found["reviewer"], found["office"], found["digest"], found["material_revision"])
             if expected != actual or grant["opened"] is None or not grant["opened"] <= found["decided"] < grant["expires"]:
                 yield "finding_authority", grant["code"]
+            if found["boundary"] != grant["boundary"]:
+                yield "finding_boundary", grant["code"]
 
 
 def scan_cases(db, key):
@@ -31,7 +35,11 @@ def scan_cases(db, key):
         row = db.execute("SELECT * FROM cases WHERE code=?", (consult["code"],)).fetchone()
         if bool(row) != (consult["state"] == "claimed"):
             yield "claim_state", consult["code"]
-        if row and consult["claimed_by"] != row["owner"]:
+        first = db.execute(
+            "SELECT owner FROM ownership_boundaries WHERE case_id=? ORDER BY boundary LIMIT 1",
+            (consult["code"],),
+        ).fetchone() if row else None
+        if row and consult["claimed_by"] != (first["owner"] if first else row["owner"]):
             yield "claim_owner", consult["code"]
         if (consult["state"] == "open") != bool(consult["card_hash"]):
             yield "claim_card_state", consult["code"]
@@ -41,8 +49,8 @@ def scan_cases(db, key):
                 yield "claim_key", consult["code"]
         if row and row["state"] == "certified":
             frozen = db.execute(
-                "SELECT 1 FROM certificates WHERE case_id=? AND cycle=? AND case_version=?",
-                (row["code"], row["cycle"], row["version"]),
+                "SELECT 1 FROM certificates WHERE case_id=? AND boundary=? AND cycle=? AND case_version=?",
+                (row["code"], row["boundary"], row["cycle"], row["version"]),
             ).fetchone()
             if not frozen:
                 yield "case_certificate", row["code"]
@@ -71,6 +79,7 @@ def certificate_references(db, row, body):
     for action in body["checks"]:
         found = db.execute("SELECT * FROM findings WHERE seq=?", (action["finding"],)).fetchone()
         if (not found or found["result"] != "verified" or found["case_id"] != row["case_id"]
+                or found["boundary"] != row["boundary"]
                 or found["category"] != action["category"] or found["material_revision"] != action["revision"]
                 or found["decided"] > row["issued"] or action["category"] in categories):
             return False
@@ -85,7 +94,7 @@ def inspect(db, key):
     failures = []
     checks = () if not physical or not references else (
         scan_cases(db, key), scan_card_updates(db), scan_versions(db),
-        scan_permits(db), scan_certificates(db, key),
+        scan_permits(db), scan_certificates(db, key), scan_boundaries(db), scan_disputes(db),
     )
     for section in checks:
         for check, identifier in section:
@@ -95,9 +104,99 @@ def inspect(db, key):
         if len(failures) >= 40:
             break
     counts = {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0] for table in
-              ("consultations", "cases", "permissions", "findings", "certificates")}
+              ("consultations", "cases", "permissions", "findings", "certificates",
+               "dispute_cases", "dispute_votes", "ownership_boundaries")}
     return {"ok": physical and references and chain["valid"] and not failures, "audit": chain,
             "database": physical, "references": references, "issues": failures, "counts": counts}
+
+
+def scan_boundaries(db):
+    for row in db.execute("SELECT * FROM cases ORDER BY code"):
+        segments = db.execute(
+            "SELECT * FROM ownership_boundaries WHERE case_id=? ORDER BY boundary", (row["code"],),
+        ).fetchall()
+        if not segments:
+            yield "boundary_missing", row["code"]
+            continue
+        current = segments[-1]
+        if current["boundary"] != row["boundary"] or current["owner"] != row["owner"]:
+            yield "boundary_current", row["code"]
+        if current["ended"] is not None:
+            yield "boundary_closed_current", row["code"]
+        for index, segment in enumerate(segments, 1):
+            if segment["boundary"] != index:
+                yield "boundary_sequence", row["code"]
+            if index < len(segments) and segment["ended"] is None:
+                yield "boundary_open_past", row["code"]
+        for table, column in (("material", "boundary"), ("permissions", "boundary"),
+                              ("findings", "boundary"), ("certificates", "boundary")):
+            for record in db.execute(
+                    f"SELECT DISTINCT {column} AS b FROM {table} WHERE case_id=?", (row["code"],)):
+                if not any(segment["boundary"] == record["b"] for segment in segments):
+                    yield "record_boundary", f"{table}:{row['code']}:{record['b']}"
+
+
+def scan_disputes(db):
+    for dispute in db.execute("SELECT * FROM dispute_cases ORDER BY code"):
+        case_row = materials.case(db, dispute["case_id"])
+        applicant = identity.lookup(db, dispute["applicant"])
+        respondent = identity.lookup(db, dispute["respondent"])
+        handler = identity.lookup(db, dispute["handler"])
+        if (not applicant or applicant["role"] != "resident"
+                or not respondent or respondent["role"] != "resident"
+                or not handler or handler["role"] != "stall"
+                or handler["office"] != dispute["booth"]):
+            yield "dispute_party", dispute["code"]
+        if dispute["booth"] != case_row["office"]:
+            yield "dispute_booth", dispute["code"]
+        votes = {row["seat"]: row for row in db.execute(
+            "SELECT * FROM dispute_votes WHERE dispute=?", (dispute["code"],))}
+        if dispute["state"] == "open":
+            if dispute["outcome"] is not None or dispute["decided"] is not None:
+                yield "dispute_open_fields", dispute["code"]
+            continue
+        if dispute["state"] != "decided" or dispute["outcome"] not in {"uphold", "transfer"}:
+            yield "dispute_state", dispute["code"]
+            continue
+        if set(votes) != {"coordinator", "auditor"}:
+            yield "dispute_votes_missing", dispute["code"]
+        coord, aud = votes.get("coordinator"), votes.get("auditor")
+        if not coord or not aud or coord["verdict"] != aud["verdict"]:
+            yield "dispute_joint", dispute["code"]
+        elif coord["verdict"] != dispute["outcome"]:
+            yield "dispute_outcome", dispute["code"]
+        if coord:
+            voter = identity.lookup(db, coord["voter"])
+            if not voter or voter["role"] != "coordinator" or voter["office"] != dispute["booth"]:
+                yield "dispute_coordinator_seat", dispute["code"]
+        if aud:
+            voter = identity.lookup(db, aud["voter"])
+            booth_office = identity.office(db, dispute["booth"], live=False)
+            voter_office = identity.office(db, voter["office"], live=False) if voter and voter["office"] else None
+            if (not voter or voter["role"] != "auditor" or voter_office is None
+                    or voter["office"] == dispute["booth"]
+                    or voter_office["area"] != booth_office["area"]):
+                yield "dispute_auditor_seat", dispute["code"]
+        if dispute["outcome"] == "uphold":
+            if case_row["owner"] != dispute["respondent"] or case_row["boundary"] != 1:
+                yield "dispute_uphold_effect", dispute["code"]
+        else:
+            if case_row["owner"] != dispute["applicant"]:
+                yield "dispute_transfer_owner", dispute["code"]
+            segment = db.execute(
+                "SELECT * FROM ownership_boundaries WHERE case_id=? AND owner=? AND ended IS NULL",
+                (dispute["case_id"], dispute["applicant"])).fetchone()
+            if segment is None or segment["boundary"] != case_row["boundary"]:
+                yield "dispute_transfer_boundary", dispute["code"]
+            old = db.execute(
+                "SELECT * FROM ownership_boundaries WHERE case_id=? AND boundary=? AND ended IS NOT NULL",
+                (dispute["case_id"], case_row["boundary"] - 1)).fetchone()
+            if old is None or old["dispute"] != dispute["code"]:
+                yield "dispute_old_boundary", dispute["code"]
+        comp = db.execute("SELECT * FROM dispute_comparisons WHERE dispute=?",
+                          (dispute["code"],)).fetchone()
+        if comp is not None and comp["handler"] != dispute["handler"]:
+            yield "dispute_comparison_handler", dispute["code"]
 
 
 def scan_card_updates(db):
@@ -119,14 +218,16 @@ def scan_card_updates(db):
 
 
 def scan_versions(db):
-    for group in db.execute("SELECT DISTINCT case_id,category FROM material ORDER BY case_id,category"):
-        cid, category = group["case_id"], group["category"]
+    for group in db.execute(
+            "SELECT DISTINCT case_id,category,boundary FROM material ORDER BY case_id,category,boundary"):
+        cid, category, boundary = group["case_id"], group["category"], group["boundary"]
         row = materials.case(db, cid)
         if category not in CHECKLISTS[row["topic"]]:
             yield "material_category", cid
         history = db.execute(
-            """SELECT * FROM material WHERE case_id=? AND category=? ORDER BY revision""",
-            (cid, category),
+            """SELECT * FROM material WHERE case_id=? AND category=? AND boundary=?
+               ORDER BY revision""",
+            (cid, category, boundary),
         ).fetchall()
         for expected, item in enumerate(history, 1):
             if item["revision"] != expected or not HEX.fullmatch(item["digest"]):
@@ -142,7 +243,8 @@ def scan_versions(db):
     for link in db.execute(
         """SELECT p.code,p.material_digest AS original,m.digest AS revision_digest
            FROM permissions p JOIN material m
-            ON m.case_id=p.case_id AND m.category=p.category AND m.revision=p.material_revision
+            ON m.case_id=p.case_id AND m.category=p.category AND m.boundary=p.boundary
+           AND m.revision=p.material_revision
            ORDER BY p.code""",
     ):
         if link["original"] != link["revision_digest"]:

@@ -121,11 +121,16 @@ def claim(db, who, now, data):
         (row["code"], who.code, row["booth"], row["topic"], now, now),
     )
     db.execute(
+        "INSERT INTO ownership_boundaries(case_id,boundary,owner,started) VALUES(?,1,?,?)",
+        (row["code"], who.code, now),
+    )
+    db.execute(
         """UPDATE consultations SET state='claimed',card_hash=NULL,claimed_by=?,claimed_at=?
            WHERE code=? AND state='open'""",
         (who.code, now, row["code"]),
     )
-    audit.log(db, now, who.code, "consultation_claimed", row["code"], cid=row["code"], offices=(row["booth"],))
+    audit.log(db, now, who.code, "consultation_claimed", row["code"], cid=row["code"],
+              offices=(row["booth"],), detail={"boundary": 1})
     return {"case": row["code"], "state": "collecting", "version": 1, "topic": row["topic"]}
 
 

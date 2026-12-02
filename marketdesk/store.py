@@ -73,25 +73,38 @@ CREATE TABLE cases(
     topic TEXT NOT NULL,
     version INTEGER NOT NULL DEFAULT 1,
     cycle INTEGER NOT NULL DEFAULT 1,
+    boundary INTEGER NOT NULL DEFAULT 1,
     state TEXT NOT NULL CHECK(state IN ('collecting','certified','closed')),
     created INTEGER NOT NULL,
     changed INTEGER NOT NULL
 );
 CREATE INDEX case_owner_idx ON cases(owner,code);
 CREATE INDEX case_office_idx ON cases(office,state,code);
+CREATE TABLE ownership_boundaries(
+    case_id TEXT NOT NULL REFERENCES cases(code),
+    boundary INTEGER NOT NULL,
+    owner TEXT NOT NULL REFERENCES people(code),
+    started INTEGER NOT NULL,
+    ended INTEGER,
+    dispute TEXT,
+    PRIMARY KEY(case_id,boundary)
+);
+CREATE INDEX boundary_owner_idx ON ownership_boundaries(owner,case_id);
 CREATE TABLE material(
     case_id TEXT NOT NULL REFERENCES cases(code),
     category TEXT NOT NULL,
+    boundary INTEGER NOT NULL,
     revision INTEGER NOT NULL,
     digest TEXT NOT NULL,
     deposited INTEGER NOT NULL,
     retired INTEGER,
-    PRIMARY KEY(case_id,category,revision)
+    PRIMARY KEY(case_id,category,boundary,revision)
 );
-CREATE UNIQUE INDEX current_material ON material(case_id,category) WHERE retired IS NULL;
+CREATE UNIQUE INDEX current_material ON material(case_id,category,boundary) WHERE retired IS NULL;
 CREATE TABLE permissions(
     code TEXT PRIMARY KEY,
     case_id TEXT NOT NULL REFERENCES cases(code),
+    boundary INTEGER NOT NULL,
     owner TEXT NOT NULL REFERENCES people(code),
     reviewer TEXT NOT NULL REFERENCES people(code),
     office TEXT NOT NULL REFERENCES offices(code),
@@ -104,14 +117,16 @@ CREATE TABLE permissions(
     opened INTEGER,
     ended INTEGER,
     close_reason TEXT,
-    FOREIGN KEY(case_id,category,material_revision) REFERENCES material(case_id,category,revision)
+    FOREIGN KEY(case_id,category,boundary,material_revision)
+        REFERENCES material(case_id,category,boundary,revision)
 );
-CREATE UNIQUE INDEX permission_pending ON permissions(case_id,category) WHERE state IN ('issued','viewed');
+CREATE UNIQUE INDEX permission_pending ON permissions(case_id,category,boundary) WHERE state IN ('issued','viewed');
 CREATE INDEX permission_reviewer ON permissions(reviewer,state,code);
 CREATE TABLE findings(
     seq INTEGER PRIMARY KEY,
     permission TEXT NOT NULL UNIQUE REFERENCES permissions(code),
     case_id TEXT NOT NULL REFERENCES cases(code),
+    boundary INTEGER NOT NULL,
     category TEXT NOT NULL,
     material_revision INTEGER NOT NULL,
     digest TEXT NOT NULL,
@@ -120,13 +135,15 @@ CREATE TABLE findings(
     result TEXT NOT NULL CHECK(result IN ('verified','needs_correction')),
     reason TEXT NOT NULL,
     decided INTEGER NOT NULL,
-    FOREIGN KEY(case_id,category,material_revision) REFERENCES material(case_id,category,revision)
+    FOREIGN KEY(case_id,category,boundary,material_revision)
+        REFERENCES material(case_id,category,boundary,revision)
 );
 CREATE INDEX finding_case ON findings(case_id,category,material_revision,seq);
 CREATE TABLE certificates(
     seq INTEGER PRIMARY KEY,
     code TEXT NOT NULL UNIQUE,
     case_id TEXT NOT NULL REFERENCES cases(code),
+    boundary INTEGER NOT NULL,
     cycle INTEGER NOT NULL,
     case_version INTEGER NOT NULL,
     issuer TEXT NOT NULL REFERENCES people(code),
@@ -135,7 +152,7 @@ CREATE TABLE certificates(
     issued INTEGER NOT NULL,
     payload TEXT NOT NULL,
     signature TEXT NOT NULL,
-    UNIQUE(case_id,cycle)
+    UNIQUE(case_id,boundary,cycle)
 );
 CREATE TABLE audit(
     seq INTEGER PRIMARY KEY,
@@ -147,7 +164,8 @@ CREATE TABLE audit(
     details TEXT NOT NULL,
     offices TEXT NOT NULL,
     previous TEXT NOT NULL,
-    fingerprint TEXT NOT NULL
+    fingerprint TEXT NOT NULL,
+    boundary INTEGER
 );
 CREATE TABLE audience(
     office TEXT NOT NULL REFERENCES offices(code),
@@ -162,6 +180,49 @@ CREATE TABLE requests(
     response TEXT NOT NULL,
     recorded INTEGER NOT NULL,
     PRIMARY KEY(person,request)
+);
+CREATE TABLE dispute_cases(
+    code TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL REFERENCES cases(code),
+    booth TEXT NOT NULL REFERENCES offices(code),
+    applicant TEXT NOT NULL REFERENCES people(code),
+    respondent TEXT NOT NULL REFERENCES people(code),
+    handler TEXT NOT NULL REFERENCES people(code),
+    topic TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    applicant_clues TEXT NOT NULL,
+    applicant_confirmed INTEGER,
+    respondent_statement TEXT,
+    respondent_facts TEXT,
+    respondent_confirmed INTEGER,
+    state TEXT NOT NULL CHECK(state IN ('open','decided')),
+    outcome TEXT CHECK(outcome IN ('uphold','transfer')),
+    created INTEGER NOT NULL,
+    accepted INTEGER NOT NULL,
+    decided INTEGER
+);
+CREATE UNIQUE INDEX dispute_open_one ON dispute_cases(case_id) WHERE state='open';
+CREATE INDEX dispute_handler_idx ON dispute_cases(handler,state,code);
+CREATE INDEX dispute_applicant_idx ON dispute_cases(applicant,code);
+CREATE INDEX dispute_respondent_idx ON dispute_cases(respondent,code);
+CREATE INDEX dispute_booth_idx ON dispute_cases(booth,state,code);
+CREATE TABLE dispute_votes(
+    dispute TEXT NOT NULL REFERENCES dispute_cases(code),
+    seat TEXT NOT NULL CHECK(seat IN ('coordinator','auditor')),
+    voter TEXT NOT NULL REFERENCES people(code),
+    verdict TEXT NOT NULL CHECK(verdict IN ('uphold','transfer')),
+    reason TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    cast INTEGER NOT NULL,
+    PRIMARY KEY(dispute,seat)
+);
+CREATE TABLE dispute_comparisons(
+    dispute TEXT PRIMARY KEY REFERENCES dispute_cases(code),
+    handler TEXT NOT NULL REFERENCES people(code),
+    conclusion TEXT NOT NULL CHECK(conclusion IN ('clues_consistent','clues_inconsistent','clues_partial')),
+    note TEXT NOT NULL DEFAULT '',
+    matches TEXT NOT NULL,
+    recorded INTEGER NOT NULL
 );
 CREATE TRIGGER immutable_finding_update BEFORE UPDATE ON findings
 BEGIN SELECT RAISE(ABORT,'immutable'); END;

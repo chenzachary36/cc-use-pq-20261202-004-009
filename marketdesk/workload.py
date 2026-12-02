@@ -1,6 +1,6 @@
 """提供不含材料摘要的办件等待与核验到期清单。"""
 
-from . import materials, review
+from . import disputes, materials, review
 from .contracts import ROLE_CATEGORY, choose, fields, forbidden, identifier, integer
 
 TWENTY_FOUR_HOURS = 86_400
@@ -9,14 +9,15 @@ LABELS = {"awaiting_material", "awaiting_consent", "awaiting_check", "needs_corr
 
 
 def todo(db, row, now):
+    hold = disputes.active_for_case(db, row["code"])
     by_category = {
         item["category"]: item for item in materials.progress(db, row)
     }
     opens = {
         item["category"]: item for item in db.execute(
-            """SELECT * FROM permissions WHERE case_id=? AND state IN ('issued','viewed')
-               AND expires>? ORDER BY code""",
-            (row["code"], now),
+            """SELECT * FROM permissions WHERE case_id=? AND boundary=?
+               AND state IN ('issued','viewed') AND expires>? ORDER BY code""",
+            (row["code"], row["boundary"], now),
         )
     }
     distribution = []
@@ -36,11 +37,17 @@ def todo(db, row, now):
         entry = {"category": topic, "state": label}
         if consent and label == "awaiting_check":
             entry["consent_until"] = consent["expires"]
+        if hold is not None and consent is not None:
+            entry["dispute_suspended"] = True
         distribution.append(entry)
     all_ready = all(item["state"] == "verified" for item in distribution)
-    return {"case": row["code"], "cycle": row["cycle"], "changed": row["changed"],
-            "target_followup": row["changed"] + TURNAROUND, "overdue": now >= row["changed"] + TURNAROUND,
-            "ready_to_certify": all_ready, "categories": distribution}
+    result = {"case": row["code"], "cycle": row["cycle"], "boundary": row["boundary"],
+              "changed": row["changed"],
+              "target_followup": row["changed"] + TURNAROUND, "overdue": now >= row["changed"] + TURNAROUND,
+              "ready_to_certify": all_ready, "categories": distribution}
+    if hold is not None:
+        result["dispute_hold"] = {"dispute": hold["code"], "state": hold["state"]}
+    return result
 
 
 def queue(db, who, now, data):
@@ -85,6 +92,9 @@ def due_soon(db, who, now, data):
            AND expires>? AND expires<=? ORDER BY code LIMIT ?""",
         (who.code, after, now, now + seconds, count + 1),
     ).fetchall()
-    items = [review.permission_view(row, now) | {"seconds_left": row["expires"] - now}
+    held_cases = {row["case_id"] for row in db.execute(
+        "SELECT case_id FROM dispute_cases WHERE state='open'").fetchall()}
+    items = [review.permission_view(row, now, suspended=row["case_id"] in held_cases)
+             | {"seconds_left": row["expires"] - now}
              for row in result[:count]]
     return {"items": items, "next_after": items[-1]["permission"] if len(result) > count else None}
